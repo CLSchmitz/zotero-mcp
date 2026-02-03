@@ -728,6 +728,170 @@ def manage_item_collections(
 
 
 @mcp.tool(
+    name="zotero_update_collection",
+    description="Update a collection's name or move it under a different parent collection.",
+)
+def update_collection(
+    collection_key: str,
+    name: str | None = None,
+    parent_collection: str | None = None,
+    *,
+    ctx: Context,
+) -> str:
+    """
+    Update a collection's properties.
+
+    Args:
+        collection_key: Key of the collection to update
+        name: New name for the collection (optional)
+        parent_collection: New parent collection key, or empty string "" to move to top level (optional)
+        ctx: MCP context
+
+    Returns:
+        Markdown-formatted summary of changes
+    """
+    try:
+        if not collection_key:
+            return "Error: Collection key is required"
+
+        if name is None and parent_collection is None:
+            return "Error: Must specify at least one of: name, parent_collection"
+
+        ctx.info(f"Updating collection {collection_key}")
+        zot = get_zotero_client()
+
+        # Fetch the collection
+        try:
+            collection = zot.collection(collection_key)
+        except Exception:
+            return f"Error: Collection not found with key: {collection_key}"
+
+        old_name = collection["data"].get("name", "Unnamed")
+        old_parent = collection["data"].get("parentCollection", False)
+
+        changes = []
+
+        # Update name if provided
+        if name is not None:
+            collection["data"]["name"] = name
+            changes.append(f"- Renamed: {old_name} -> {name}")
+
+        # Update parent if provided
+        if parent_collection is not None:
+            # Empty string means move to top level
+            if parent_collection == "":
+                collection["data"]["parentCollection"] = False
+                changes.append(f"- Moved to: top level")
+            else:
+                collection["data"]["parentCollection"] = parent_collection
+                changes.append(f"- Moved under: {parent_collection}")
+
+        # Apply the update
+        zot.update_collection(collection)
+
+        # Build response
+        current_name = collection["data"].get("name", "Unnamed")
+        output = [
+            "# Collection Updated",
+            "",
+            f"**Collection:** {current_name}",
+            f"**Key:** {collection_key}",
+            "",
+            "## Changes",
+        ]
+        output.extend(changes)
+
+        return "\n".join(output)
+
+    except Exception as e:
+        ctx.error(f"Error updating collection: {str(e)}")
+        return f"Error updating collection: {str(e)}"
+
+
+@mcp.tool(
+    name="zotero_search_collections",
+    description="Search for collections by name.",
+)
+def search_collections(
+    query: str,
+    limit: int | str = 20,
+    *,
+    ctx: Context,
+) -> str:
+    """
+    Search for collections by name.
+
+    Args:
+        query: Search term to match against collection names (case-insensitive)
+        limit: Maximum number of results to return
+        ctx: MCP context
+
+    Returns:
+        Markdown-formatted list of matching collections
+    """
+    try:
+        if not query:
+            return "Error: Search query is required"
+
+        if isinstance(limit, str):
+            limit = int(limit)
+
+        ctx.info(f"Searching collections for: {query}")
+        zot = get_zotero_client()
+
+        # Fetch all collections
+        collections = zot.collections()
+
+        # Build a map for parent lookups
+        collection_map = {c["key"]: c for c in collections}
+
+        # Filter by query (case-insensitive)
+        query_lower = query.lower()
+        matches = [
+            c for c in collections
+            if query_lower in c["data"].get("name", "").lower()
+        ]
+
+        if not matches:
+            return f"No collections found matching: {query}"
+
+        # Limit results
+        matches = matches[:limit]
+
+        # Format output
+        output = [
+            f"# Collections Matching: {query}",
+            "",
+            f"Found {len(matches)} collection(s)",
+            "",
+        ]
+
+        for c in matches:
+            key = c["key"]
+            name = c["data"].get("name", "Unnamed")
+            parent_key = c["data"].get("parentCollection", False)
+            num_items = c["meta"].get("numItems", 0)
+
+            output.append(f"## {name}")
+            output.append(f"**Key:** {key}")
+            output.append(f"**Items:** {num_items}")
+
+            if parent_key and parent_key in collection_map:
+                parent_name = collection_map[parent_key]["data"].get("name", "Unknown")
+                output.append(f"**Parent:** {parent_name} ({parent_key})")
+            else:
+                output.append("**Parent:** None (top-level)")
+
+            output.append("")
+
+        return "\n".join(output)
+
+    except Exception as e:
+        ctx.error(f"Error searching collections: {str(e)}")
+        return f"Error searching collections: {str(e)}"
+
+
+@mcp.tool(
     name="zotero_get_item_children",
     description="Get all child items (attachments, notes) for a specific Zotero item."
 )
