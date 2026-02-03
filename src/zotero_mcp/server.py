@@ -527,6 +527,207 @@ def get_collection_items(
 
 
 @mcp.tool(
+    name="zotero_create_collection",
+    description="Create a new collection in Zotero. Optionally nest it under a parent collection.",
+)
+def create_collection(
+    name: str,
+    parent_collection: str | None = None,
+    *,
+    ctx: Context,
+) -> str:
+    """
+    Create a new collection in Zotero.
+
+    Args:
+        name: Name for the new collection
+        parent_collection: Optional parent collection key to nest under
+        ctx: MCP context
+
+    Returns:
+        Markdown-formatted result with the new collection key
+    """
+    try:
+        if not name:
+            return "Error: Collection name is required"
+
+        ctx.info(f"Creating collection: {name}")
+        zot = get_zotero_client()
+
+        # Build collection dict
+        collection_data: dict[str, str] = {"name": name}
+        if parent_collection:
+            collection_data["parentCollection"] = parent_collection
+
+        # Create the collection
+        result = zot.create_collections([collection_data])
+
+        # Extract the created collection key
+        if "success" in result and result["success"]:
+            successful = result["success"]
+            if successful:
+                collection_key = successful.get("0", "")
+                parent_info = f"**Parent:** {parent_collection}" if parent_collection else "**Parent:** None (top-level)"
+                return f"# Collection Created\n\n**Name:** {name}\n**Key:** {collection_key}\n{parent_info}"
+
+        # Handle failure
+        failed_info = result.get("failed", {})
+        return f"Error: Failed to create collection: {failed_info}"
+
+    except Exception as e:
+        ctx.error(f"Error creating collection: {str(e)}")
+        return f"Error creating collection: {str(e)}"
+
+
+@mcp.tool(
+    name="zotero_manage_item_collections",
+    description="Manage collection memberships for Zotero items. Add items to collections, remove them, or set exact memberships.",
+)
+def manage_item_collections(
+    item_keys: list[str] | str,
+    add_collections: list[str] | str | None = None,
+    remove_collections: list[str] | str | None = None,
+    set_collections: list[str] | str | None = None,
+    *,
+    ctx: Context,
+) -> str:
+    """
+    Manage which collections Zotero items belong to.
+
+    Args:
+        item_keys: One or more Zotero item keys to modify (string or list)
+        add_collections: Collection keys to add items to (string or list or JSON string)
+        remove_collections: Collection keys to remove items from (string or list or JSON string)
+        set_collections: Replace all collection memberships with these (cannot combine with add/remove)
+        ctx: MCP context
+
+    Returns:
+        Markdown-formatted summary of changes made
+    """
+    import json as json_module
+
+    try:
+        # Validate inputs
+        if not item_keys:
+            return "Error: At least one item key is required"
+
+        if not any([add_collections, remove_collections, set_collections]):
+            return "Error: Must specify at least one of: add_collections, remove_collections, or set_collections"
+
+        if set_collections and (add_collections or remove_collections):
+            return "Error: set_collections cannot be used together with add_collections or remove_collections"
+
+        # Parse JSON strings and normalize to lists
+        def parse_to_list(value: list[str] | str | None) -> list[str]:
+            if value is None:
+                return []
+            if isinstance(value, list):
+                return value
+            # Try parsing as JSON
+            try:
+                parsed = json_module.loads(value)
+                if isinstance(parsed, list):
+                    return parsed
+                return [str(parsed)]
+            except json_module.JSONDecodeError:
+                # Treat as single string value
+                return [value]
+
+        item_keys_list = parse_to_list(item_keys)
+        add_list = parse_to_list(add_collections)
+        remove_list = parse_to_list(remove_collections)
+        set_list = parse_to_list(set_collections)
+
+        ctx.info(f"Managing collections for {len(item_keys_list)} item(s)")
+        zot = get_zotero_client()
+
+        # Track results
+        updated_count = 0
+        failed_count = 0
+        details: list[str] = []
+
+        for item_key in item_keys_list:
+            try:
+                # Fetch the item
+                item = zot.item(item_key)
+                if not item:
+                    details.append(f"### Item: {item_key}\n- **Error:** Item not found")
+                    failed_count += 1
+                    continue
+
+                item_title = item["data"].get("title", "Untitled")
+                current_collections = item["data"].get("collections", [])
+
+                # Determine new collections
+                if set_list:
+                    # Overwrite mode
+                    new_collections = list(set_list)
+                    added = [c for c in new_collections if c not in current_collections]
+                    removed = [c for c in current_collections if c not in new_collections]
+                else:
+                    # Incremental mode
+                    new_collections = list(current_collections)
+
+                    # Add collections
+                    added = []
+                    for coll_key in add_list:
+                        if coll_key not in new_collections:
+                            new_collections.append(coll_key)
+                            added.append(coll_key)
+
+                    # Remove collections
+                    removed = []
+                    for coll_key in remove_list:
+                        if coll_key in new_collections:
+                            new_collections.remove(coll_key)
+                            removed.append(coll_key)
+
+                # Check if update needed
+                if set(new_collections) == set(current_collections):
+                    details.append(f"### Item: {item_title} ({item_key})\n- No changes needed")
+                    continue
+
+                # Update the item
+                item["data"]["collections"] = new_collections
+                zot.update_item(item)
+                updated_count += 1
+
+                # Build detail entry
+                detail_lines = [f"### Item: {item_title} ({item_key})"]
+                if added:
+                    detail_lines.append(f"- Added to: {', '.join(added)}")
+                if removed:
+                    detail_lines.append(f"- Removed from: {', '.join(removed)}")
+                detail_lines.append(f"- Current collections: {', '.join(new_collections) if new_collections else 'None'}")
+                details.append("\n".join(detail_lines))
+
+            except Exception as e:
+                ctx.error(f"Failed to update item {item_key}: {str(e)}")
+                details.append(f"### Item: {item_key}\n- **Error:** {str(e)}")
+                failed_count += 1
+
+        # Build response
+        output = [
+            "# Collection Membership Updated",
+            "",
+            "## Summary",
+            f"- Items processed: {len(item_keys_list)}",
+            f"- Items updated: {updated_count}",
+            f"- Items failed: {failed_count}",
+            "",
+            "## Details",
+            "",
+        ]
+        output.extend(details)
+
+        return "\n".join(output)
+
+    except Exception as e:
+        ctx.error(f"Error managing item collections: {str(e)}")
+        return f"Error managing item collections: {str(e)}"
+
+
+@mcp.tool(
     name="zotero_get_item_children",
     description="Get all child items (attachments, notes) for a specific Zotero item."
 )
